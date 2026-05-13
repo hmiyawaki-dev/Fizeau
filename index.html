@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>フィゾーの光速測定シミュレーター（最終調整版）</title>
+  <style>
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #1e1e1e; color: #eee; margin: 0; padding: 20px; }
+    h1 { text-align: center; color: #4fc3f7; margin-bottom: 5px; }
+    .subtitle { text-align: center; color: #b0bec5; margin-bottom: 20px; font-size: 0.9em; }
+    .container { max-width: 900px; margin: 0 auto; background: #2d2d2d; padding: 20px; border-radius: 10px; box-shadow: 0 4px 15px rgba(0,0,0,0.5); }
+    .canvas-container { margin-bottom: 15px; }
+    p { line-height: 1.6; margin-bottom: 5px; color: #b0bec5; font-size: 0.95em; }
+    strong { color: #fff; }
+    canvas { background: #000; display: block; width: 100%; border-radius: 5px; border: 1px solid #444; }
+    
+    .dashboard { display: flex; gap: 20px; margin-top: 20px; }
+    
+    .controls { flex: 2; background: #3d3d3d; padding: 20px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; }
+    .slider-row { display: flex; align-items: center; gap: 15px; }
+    input[type=range] { flex: 1; cursor: pointer; }
+    .label { font-size: 1.1em; font-weight: bold; }
+    .value-display { font-family: monospace; font-size: 1.4em; color: #ffeb3b; width: 80px; text-align: right; }
+    .unit { font-size: 0.9em; color: #aaa; }
+    .hint { font-size: 0.8em; color: #ffb74d; margin-top: 10px; text-align: center; }
+
+    .status-panel { flex: 1; background: #222; border: 2px solid #555; padding: 15px; border-radius: 5px; text-align: center; }
+    .status-title { font-size: 0.9em; color: #aaa; margin-bottom: 10px; }
+    .status-text { font-size: 1.4em; font-weight: bold; margin-bottom: 10px; transition: color 0.2s; }
+    .intensity-bar-bg { width: 100%; height: 20px; background: #111; border-radius: 10px; overflow: hidden; border: 1px solid #444; }
+    .intensity-bar-fill { height: 100%; width: 100%; background: #ffeb3b; transition: width 0.1s, background-color 0.2s; }
+    
+    .params { display: flex; justify-content: space-around; background: #111; padding: 10px; border-radius: 5px; margin-bottom: 15px; font-family: monospace; font-size: 1.1em;}
+    .param-item { color: #81c784; }
+  </style>
+</head>
+<body>
+
+<div class="container">
+  <h1>フィゾーの光速測定シミュレーター</h1>
+  <div class="subtitle">光の往復時間を利用した速度計算モデル</div>
+
+  <div class="params">
+    <div class="param-item">鏡までの距離 <b>L = 7,500 km</b></div>
+    <div class="param-item">歯車の歯数 <b>N = 10 歯</b></div>
+  </div>
+  
+  <div class="canvas-container">
+    <p><strong>横からの図（光の経路）</strong>: 往路（黄）と復路（赤）が重ならないよう僅かにずらしています。</p>
+    <canvas id="sideCanvas" width="850" height="150"></canvas>
+  </div>
+
+  <div class="canvas-container">
+    <p><strong>観測者視点（光の見え方）</strong>: 歯車越しに鏡からの反射光を観測します。</p>
+    <canvas id="frontCanvas" width="850" height="300"></canvas>
+  </div>
+
+  <div class="dashboard">
+    <div class="controls">
+      <div class="slider-row">
+        <div class="label">回転速度 (n):</div>
+        <input type="range" id="speedSlider" min="0" max="3" value="0" step="0.05">
+        <div class="value-display" id="speedValue">0.00</div>
+        <div class="unit">Hz (回転/秒)</div>
+      </div>
+      <div class="hint">※光が往復するまでタイムラグ（約1秒）があるため、変化は遅れて現れます。</div>
+    </div>
+
+    <div class="status-panel">
+      <div class="status-title">現在の観測状態</div>
+      <div class="status-text" id="statusText">🟢 最大光量（通過）</div>
+      <div class="intensity-bar-bg">
+        <div class="intensity-bar-fill" id="intensityBar"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  const sideCtx = document.getElementById('sideCanvas').getContext('2d');
+  const frontCtx = document.getElementById('frontCanvas').getContext('2d');
+  const speedSlider = document.getElementById('speedSlider');
+  const speedValue = document.getElementById('speedValue');
+  const statusText = document.getElementById('statusText');
+  const intensityBar = document.getElementById('intensityBar');
+
+  // --- 設定値 ---
+  const L_vis = 400;           
+  const c_vis = 800;           
+  const sourceX = 80;
+  const gearX = 150;
+  const mirrorX = gearX + L_vis;
+  
+  const numTeeth = 10;         
+  let gearAngle = 0;           
+  let photons = [];            
+  const hitHistory = [];
+  const maxPossibleHits = 30;  
+
+  function isOpen(angle) {
+    const toothAngle = (2 * Math.PI) / numTeeth;
+    let relAngle = (angle % (2 * Math.PI) + (2 * Math.PI)) % (2 * Math.PI);
+    let phase = (relAngle % toothAngle) / toothAngle;
+    // ★物理判定を逆転させ、見た目と完全に一致させました
+    return phase >= 0.5; 
+  }
+
+  let lastTime = performance.now();
+
+  function update() {
+    const now = performance.now();
+    const dt = (now - lastTime) / 1000;
+    lastTime = now;
+
+    const n_Hz = parseFloat(speedSlider.value);
+    speedValue.textContent = n_Hz.toFixed(2);
+    
+    // 逆回転
+    const visualOmega = n_Hz * (Math.PI / numTeeth);
+    gearAngle -= visualOmega * dt;
+
+    photons.push({ x: sourceX, dir: 1, active: true });
+
+    let hitsThisFrame = 0;
+    const gearOpen = isOpen(gearAngle);
+
+    for (let i = photons.length - 1; i >= 0; i--) {
+      let p = photons[i];
+      if (!p.active) continue;
+      let nextX = p.x + p.dir * c_vis * dt;
+      if (p.x <= gearX && nextX > gearX && p.dir === 1) {
+        if (!gearOpen) { p.active = false; continue; }
+      }
+      if (p.x <= mirrorX && nextX > mirrorX && p.dir === 1) {
+        p.dir = -1; 
+        nextX = mirrorX - (nextX - mirrorX);
+      }
+      if (p.x >= gearX && nextX < gearX && p.dir === -1) {
+        if (!gearOpen) { p.active = false; continue; }
+      }
+      if (p.x >= sourceX && nextX < sourceX && p.dir === -1) {
+        p.active = false;
+        hitsThisFrame++;
+        continue;
+      }
+      p.x = nextX;
+    }
+    photons = photons.filter(p => p.active);
+
+    hitHistory.push(hitsThisFrame);
+    if (hitHistory.length > maxPossibleHits) hitHistory.shift();
+    const totalHits = hitHistory.reduce((a, b) => a + b, 0);
+    const intensity = Math.min(1.0, totalHits / maxPossibleHits);
+    
+    intensityBar.style.width = (intensity * 100) + '%';
+    if (intensity === 0) {
+      statusText.textContent = '🔴 完全に遮断（暗黒）';
+      statusText.style.color = '#ef5350';
+      intensityBar.style.backgroundColor = '#ef5350';
+    } else if (intensity > 0.95) {
+      statusText.textContent = '🟢 最大光量（通過）';
+      statusText.style.color = '#66bb6a';
+      intensityBar.style.backgroundColor = '#66bb6a';
+    } else {
+      statusText.textContent = '🟡 部分的に観測';
+      statusText.style.color = '#ffeb3b';
+      intensityBar.style.backgroundColor = '#ffeb3b';
+    }
+
+    draw(intensity);
+    requestAnimationFrame(update);
+  }
+
+  function draw(intensity) {
+    // --- 横からの図 ---
+    sideCtx.clearRect(0, 0, 850, 150);
+    
+    // 距離 L のラベル表示
+    sideCtx.fillStyle = '#81c784';
+    sideCtx.font = 'bold 14px monospace';
+    sideCtx.fillText("L = 7,500 km", (gearX + mirrorX) / 2 - 45, 45);
+    // 補助線
+    sideCtx.strokeStyle = '#333'; sideCtx.lineWidth = 1;
+    sideCtx.beginPath(); sideCtx.moveTo(gearX, 50); sideCtx.lineTo(mirrorX, 50); sideCtx.stroke();
+
+    sideCtx.fillStyle = '#ff9800'; sideCtx.fillRect(sourceX - 20, 65, 20, 20);
+    sideCtx.fillStyle = '#fff'; sideCtx.font = '12px sans-serif'; sideCtx.fillText("光源/観測", sourceX - 35, 105);
+    
+    sideCtx.fillStyle = '#cfd8dc'; sideCtx.fillRect(mirrorX, 50, 10, 50);
+    sideCtx.fillText("反射鏡", mirrorX - 10, 115);
+
+    // 歯車の窓
+    const gearW = 20;
+    const gLeft = gearX - gearW / 2;
+    const windowY = 35;
+    const windowH = 80;
+    sideCtx.fillStyle = '#000'; sideCtx.fillRect(gLeft, windowY, gearW, windowH);
+    sideCtx.strokeStyle = '#00e5ff'; sideCtx.lineWidth = 1; sideCtx.strokeRect(gLeft, windowY, gearW, windowH);
+    sideCtx.fillStyle = '#00e5ff'; sideCtx.fillText("歯車", gLeft - 2, windowY + windowH + 15);
+
+    sideCtx.save();
+    sideCtx.beginPath(); sideCtx.rect(gLeft, windowY, gearW, windowH); sideCtx.clip();
+
+    sideCtx.fillStyle = '#607d8b';
+    const tAngle = (2 * Math.PI) / numTeeth;
+    let relAngle = (gearAngle % (2 * Math.PI) + (2 * Math.PI)) % (2 * Math.PI);
+    let phase = (relAngle % tAngle) / tAngle; 
+    
+    let pitch = 160; 
+    let dy = phase * pitch; 
+    // ★ 描画スタート位置をズラし、灰色（歯）と黒（隙間）の見た目を逆転させました
+    let startY = -5; 
+
+    for (let k = -1; k <= 2; k++) {
+      let toothY = startY + dy + k * pitch;
+      sideCtx.fillRect(gLeft, toothY, gearW, 80); 
+    }
+    sideCtx.restore();
+
+    photons.forEach(p => {
+      sideCtx.fillStyle = (p.dir === 1) ? '#ffeb3b' : '#ff3333';
+      let drawY = (p.dir === 1) ? 73 : 77;
+      sideCtx.beginPath(); sideCtx.arc(p.x, drawY, 2.5, 0, Math.PI * 2); sideCtx.fill();
+    });
+
+    // --- 観測者視点 ---
+    frontCtx.clearRect(0, 0, 850, 300);
+    
+    // 歯数 N のラベル表示
+    frontCtx.fillStyle = '#81c784';
+    frontCtx.font = 'bold 16px monospace';
+    frontCtx.fillText("N = 10 歯", 20, 35);
+
+    const cx = 850 / 2; const cy = 300 / 2;
+    const radius = 100; const innerRadius = 70;
+    const windowDistance = (innerRadius + radius) / 2;
+
+    if (intensity > 0) {
+      frontCtx.fillStyle = `rgba(255, 235, 59, ${intensity})`;
+      frontCtx.shadowBlur = 25 * intensity;
+      frontCtx.shadowColor = '#ffeb3b';
+      frontCtx.beginPath(); frontCtx.arc(cx + windowDistance, cy, 18, 0, Math.PI * 2); frontCtx.fill();
+      frontCtx.shadowBlur = 0;
+    }
+
+    frontCtx.save();
+    frontCtx.translate(cx, cy);
+    frontCtx.rotate(gearAngle);
+    
+    frontCtx.fillStyle = '#455a64';
+    frontCtx.beginPath(); frontCtx.arc(0, 0, innerRadius, 0, Math.PI * 2); frontCtx.fill();
+
+    frontCtx.fillStyle = '#607d8b';
+    const toothAngle = (2 * Math.PI) / numTeeth;
+    for (let i = 0; i < numTeeth; i++) {
+      const startAngle = i * toothAngle + toothAngle / 2;
+      const endAngle = (i + 1) * toothAngle;
+      frontCtx.beginPath();
+      frontCtx.moveTo(Math.cos(startAngle) * innerRadius, Math.sin(startAngle) * innerRadius);
+      frontCtx.lineTo(Math.cos(startAngle) * radius, Math.sin(startAngle) * radius);
+      frontCtx.arc(0, 0, radius, startAngle, endAngle);
+      frontCtx.lineTo(Math.cos(endAngle) * innerRadius, Math.sin(endAngle) * innerRadius);
+      frontCtx.fill();
+    }
+    frontCtx.restore();
+
+    frontCtx.strokeStyle = '#fff'; frontCtx.lineWidth = 2;
+    frontCtx.beginPath(); frontCtx.arc(cx + windowDistance, cy, 20, 0, Math.PI * 2); frontCtx.stroke();
+    frontCtx.fillStyle = '#fff'; frontCtx.font = '14px sans-serif'; frontCtx.fillText("覗き穴", cx + windowDistance - 20, cy - 30);
+  }
+
+  requestAnimationFrame(update);
+</script>
+
+</body>
+</html>
